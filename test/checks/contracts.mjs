@@ -13,6 +13,10 @@ import {
 	detectContextLengthExceeded,
 	parsePiJsonLines,
 } from "../../src/runners/headless-model.ts";
+import {
+	resultPayloadIsRunning,
+	toolResultIsRunning,
+} from "../../src/orchestrate/tool-contract.ts";
 
 const plannedInput = {
 	backend: "auto",
@@ -66,6 +70,23 @@ assert.equal(validation.input.workspace.mode, "auto");
 assert.equal(validation.input.model, "kimi-coding/kimi-for-coding");
 assert.deepEqual(validation.input.tools, ["read", "grep"]);
 assert.equal(validation.input.thinking, "xhigh");
+
+assert.equal(resultPayloadIsRunning({ result: { status: "running" } }), true);
+assert.equal(
+	resultPayloadIsRunning({ results: [{ status: "completed" }, { status: "running" }] }),
+	true,
+);
+assert.equal(resultPayloadIsRunning({ result: { status: "completed" } }), false);
+assert.equal(resultPayloadIsRunning({ results: [{ status: "failed" }] }), false);
+assert.equal(toolResultIsRunning({ details: { result: { status: "running" } } }), true);
+assert.equal(
+	toolResultIsRunning({ details: { results: [{ status: "running" }] } }),
+	true,
+);
+assert.equal(
+	toolResultIsRunning({ details: { result: { status: "completed" } } }),
+	false,
+);
 assert.equal(validation.input.systemPrompt, "Compiled system prompt");
 assert.deepEqual(validation.input.skills, ["/tmp/skill"]);
 assert.deepEqual(validation.input.extensions, ["/tmp/extension.ts"]);

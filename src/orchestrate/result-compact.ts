@@ -20,6 +20,7 @@ import {
 	textResult,
 	displayText,
 	addOutputPreview,
+	type SubagentMessageSender,
 	type ToolTextContent,
 	type ToolResult,
 } from "./tool-contract.ts";
@@ -38,6 +39,18 @@ interface ToolResultDetails {
 function resultSummary(payload: unknown): string {
 	if (!isRecord(payload)) return "Done";
 	const status = displayText(payload.status, 20) ?? "completed";
+	if (Array.isArray(payload.results)) {
+		const label =
+			status === "running"
+				? "Started"
+				: status === "failed"
+					? "Failed"
+					: status === "cancelled"
+						? "Cancelled"
+						: "Completed";
+		const count = payload.results.length;
+		return [label, `${count} run${count === 1 ? "" : "s"}`].join(" · ");
+	}
 	const runId = displayText(payload.runId, 32);
 	const backend = displayText(payload.backend, 16);
 	const failureKind = displayText(payload.failureKind, 24);
@@ -251,6 +264,7 @@ interface NotificationContext {
 	ui?: {
 		notify?: (message: string, level?: "info" | "warning" | "error") => void;
 	};
+	sendMessage?: SubagentMessageSender["sendMessage"];
 }
 
 interface ProjectAgentApprovalContext extends NotificationContext {

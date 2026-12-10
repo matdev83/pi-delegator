@@ -162,7 +162,7 @@ Once installed, Pi automatically knows how to delegate tasks using the `subagent
 |---|---|---|
 | `/subagent panel` | Opens the full-screen interactive TUI dashboard. | Use whenever you want an overview of active runs, elapsed times, historical attempts, and recent logs. |
 | `/subagent watch [number\|runId]` | Opens a live modal watching a worker's streaming output. | Use to inspect what a specific worker is currently doing (e.g. `/subagent watch 1` for worker #1). Press `q` or `Esc` to exit. |
-| `/subagent kill [runId]` | Cancels an active subagent run. | Use to abort a runaway worker. If only one worker is active, the `runId` argument is optional. |
+| `/subagent kill [number\|runId]` | Cancels an active subagent run. | Use to abort a runaway worker. If only one worker is active, the argument is optional; otherwise pass the session number (e.g. `1`) or the run ID. |
 | `/subagent kill all` | Cancels all active workers in the current session. | Emergency stop to terminate all running subagents at once. |
 | `/subagent enable` | Enables the `subagent` tool for the current session. | Re-enables subagent capabilities if previously disabled (enabled by default). |
 | `/subagent disable` | Hides the `subagent` tool from the model. | Use when you want Pi to solve everything directly without delegating to subagents. |

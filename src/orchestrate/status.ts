@@ -91,6 +91,8 @@ export interface RunChildSummary {
 export interface RunStatusSnapshot {
 	runId: string;
 	attemptId: string;
+	/** Stable one-based launch number within the parent session, when recorded. */
+	sessionOrdinal?: number;
 	/** @deprecated v1 compatibility only. */
 	taskId?: string;
 	correlationId?: string;
@@ -572,6 +574,9 @@ function snapshotFromRecord(
 			ref.taskId ??
 			record.latestAttemptId ??
 			"unknown",
+		...(record.sessionOrdinal === undefined
+			? {}
+			: { sessionOrdinal: record.sessionOrdinal }),
 		correlationId: record.correlationId,
 		backend: attempt?.backend ?? record.backend ?? "headless",
 		status: record.status,
@@ -621,6 +626,9 @@ function mergeRecordSnapshot(
 	return {
 		...snapshot,
 		correlationId: snapshot.correlationId ?? record.correlationId,
+		...(record.sessionOrdinal === undefined
+			? {}
+			: { sessionOrdinal: record.sessionOrdinal }),
 		status: lifecycle.status,
 		failureKind: lifecycle.failureKind,
 		completedAt: lifecycle.completedAt,

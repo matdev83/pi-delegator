@@ -81,12 +81,12 @@ TUI commands:
 /subagent disable
 /subagent panel
 /subagent watch [number|runId]
-/subagent kill [runId|all]
+/subagent kill [number|runId|all]
 ```
 
 `/subagent enable` and `/subagent disable` control whether the `subagent` tool is active for the current Pi session. Disabling removes the tool from the active LLM tool set and rebuilds the system prompt, so the model cannot call it or see its tool schema. The command itself remains available so the feature can be re-enabled later. The setting is session-local and defaults to enabled.
 
-`/subagent kill` cancels the only active run in the current session. When multiple runs are active, specify `/subagent kill <runId>` or use `/subagent kill all` to cancel all active runs in the session. It uses the same graceful interrupt and escalation path as the tool's `action: "interrupt"`.
+`/subagent kill` cancels the only active run in the current session. When multiple runs are active, specify `/subagent kill <number|runId>` or use `/subagent kill all` to cancel all active runs in the session. It uses the same graceful interrupt and escalation path as the tool's `action: "interrupt"`. Targets resolve within the current session across working directories, so a run launched into a different worktree can be addressed by its session number or run ID from the session cwd.
 
 ## Actions
 
@@ -269,7 +269,9 @@ Start a detached run by calling `subagent` with `async: true`, `onComplete: "det
 }
 ```
 
-`asyncDependency` can be `needed-before-final`, `background`, or `unclassified`. `onComplete` can be `return`, `detach`, or `notify`. `notify` sends an internal Pi notification/update when the run completes; it does not call external webhooks.
+`asyncDependency` can be `needed-before-final`, `background`, or `unclassified`. `onComplete` can be `return`, `detach`, or `notify`. Completion notices are delivered to the parent session as a custom message that wakes the model (queued behind the current turn) with the run's session number, status, and a bounded output preview; a toast is shown to the user as well. `async: true` launches notify by default; `onComplete: "detach"` is the explicit fire-and-forget opt-out. Notices do not call external webhooks.
+
+Lifecycle actions (`status`, `logs`, `wait`, `interrupt`, `mark-background`, `reconcile`) accept either the exact `runId` or the run's session number as a string (`"2"` for `#2`), resolved within the current session across working directories.
 
 Check status with another `subagent` tool call:
 
@@ -619,7 +621,7 @@ Timeout notes:
 
 - The tool does not expose `timeoutMs`; runs are not killed by a default deadline. Use `interrupt` explicitly if a run must be stopped.
 - `action:"wait"` polls until the run is terminal, with an internal 4-hour default deadline. Its `status:"completed"` means polling reached a terminal run; check `snapshot.status` for run success/failure/cancellation.
-- `onComplete:"notify"` uses an internal completion monitor with a long safety window (up to 24h); it does not kill the worker. The monitor polls in the parent process and has no cancellation handle, so long-lived SDK embeddings should prefer `onComplete:"detach"` plus explicit `action:"status"`/`"wait"` polling. Orchestrators that need a shorter SLA can pass `timeoutMs` through the code API (`runSubagent`/`waitForSubagent`).
+- Completion notices (`onComplete:"notify"`, or any `async: true` launch not marked `"detach"`) use an internal completion monitor with a long safety window (up to 24h); it does not kill the worker. Delivery is recorded on the run result (`completion.notified`), and pending monitors for the session's runs are re-armed when the host session starts, so a run that finishes while Pi is closed still notifies on return. The monitor polls in the parent process and has no cancellation handle, so long-lived SDK embeddings should prefer `onComplete:"detach"` plus explicit `action:"status"`/`"wait"` polling. Orchestrators that need a shorter SLA can pass `timeoutMs` through the code API (`runSubagent`/`waitForSubagent`).
 
 ## Artifacts
 
@@ -675,7 +677,7 @@ subagent run · single · worker · Run `go test …` · async · 1m23s · live 
 The progress suffix is polled from the run artifacts (`.pi/agent/runs/<run>/attempts/<attempt>/`) once per second and includes:
 
 - elapsed time (`9s`, `1m23s`)
-- the last meaningful line of the run's output (parsed from `pi-events.jsonl` for herdr runs, `output.log` otherwise)
+- the last meaningful line of the run's output (parsed from `pi-events.jsonl`, falling back to `output.log` when the event file is empty)
 - the terminal outcome once the run finishes (`done in …`, `failed after …`)
 
 Only runs in the tool call's working directory are considered, matched by start-time recency; when several subagent calls run concurrently each call is matched to the next unmatched run in start order.
@@ -689,7 +691,7 @@ Each subagent run in the current session can be watched in a modal overlay with 
 | `Alt+Shift+1` … `Alt+Shift+9` | Open live progress for stable subagent `#1` … `#9` |
 | `Ctrl+Shift+1` … `Ctrl+Shift+9` | Same (alternate chord) |
 
-Subagent numbers are assigned monotonically within the Pi session: the first run is `#1`, the next is `#2`, and completed tool rows retain their number. `/subagent watch N` and the numbered shortcuts resolve that same stable number. `/subagent watch <runId>` resolves an exact run ID only within the current session. Malformed or missing targets produce a warning. `Ctrl+Shift+U` opens the latest run. The modal shows status, elapsed time, last activity, the task text, and a live tail of the run's output. `↑`/`↓`/`j`/`k` scroll the output; `q`/`esc` close it. The modal refreshes once per second while open.
+Subagent numbers are assigned monotonically within the Pi session: the first run is `#1`, the next is `#2`, and completed tool rows retain their number. `/subagent watch N` and the numbered shortcuts resolve that same stable number. `/subagent watch <runId>` resolves an exact run ID only within the current session. Both forms resolve across working directories: a run launched with a task cwd in another worktree is still found by its session number or run ID from the session cwd. Malformed or missing targets produce a warning. `Ctrl+Shift+U` opens the latest run. The modal shows status, elapsed time, last activity, the task text, and a live tail of the run's output. `↑`/`↓`/`j`/`k` scroll the output; `q`/`esc` close it. The modal refreshes once per second while open.
 
 > **Terminal support**: plain `Ctrl+<digit>` is intentionally not used. On Windows it can be encoded inconsistently or collide with the host's interrupt/key handling. Try the `Ctrl+Shift+<digit>` alternate if your terminal does not report `Alt+Shift+<digit>`.
 
