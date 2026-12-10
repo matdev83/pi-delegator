@@ -1,4 +1,5 @@
 import { resolve } from "node:path";
+import { Text } from "@earendil-works/pi-tui";
 import type {
 	ExtensionAPI,
 	ExtensionCommandContext,
@@ -34,8 +35,12 @@ import {
 	isRunAction,
 	isLogsAction,
 	isRecord,
+	toolResultIsRunning,
 	handleKillCommand,
 	notifyKillResult,
+	resumePendingCompletionNotifications,
+	SUBAGENT_COMPLETION_MESSAGE_TYPE,
+	type SubagentMessageSender,
 } from "./orchestrate/tool-executor.ts";
 import { interruptRun } from "./orchestrate/interrupt.ts";
 import { reconcileSubagentRun } from "./orchestrate/reconcile.ts";
@@ -57,6 +62,9 @@ export default function registerSubagentEngine(pi: ExtensionAPI) {
 		});
 		pi.on("tool_execution_end", (event) => {
 			if (event.toolName !== TOOL_NAME) return;
+			// An async tool result only confirms the launch. Keep polling the
+			// durable run so the row tracks it to its real terminal state.
+			if (!event.isError && toolResultIsRunning(event.result)) return;
 			// The host's terminal event is authoritative even if registry finalization
 			// is delayed or fails. The settled result row no longer needs polling.
 			settleProgress(event.toolCallId, event.isError ? "failed" : "completed");
@@ -69,6 +77,10 @@ export default function registerSubagentEngine(pi: ExtensionAPI) {
 		pi.on("session_start", async (_event, ctx) => {
 			resetWidgetOrdinals();
 			setSubagentToolEnabled(pi, isSubagentToolEnabled(pi, ctx), ctx);
+			void resumePendingCompletionNotifications(
+				completionMessageSender(pi),
+				ctx,
+			).catch(() => undefined);
 			await refreshSubagentCatalog(pi, ctx.cwd);
 		});
 		pi.on("session_tree", async (_event, ctx) => {
@@ -79,7 +91,7 @@ export default function registerSubagentEngine(pi: ExtensionAPI) {
 	if (typeof pi.registerCommand === "function") {
 		pi.registerCommand("subagent", {
 			description:
-				"Subagent utilities. Use `/subagent enable|disable` to control LLM exposure, `/subagent panel` for status, `/subagent watch [number|runId]` for a live run, or `/subagent kill [runId|all]` to cancel runs.",
+				"Subagent utilities. Use `/subagent enable|disable` to control LLM exposure, `/subagent panel` for status, `/subagent watch [number|runId]` for a live run, or `/subagent kill [number|runId|all]` to cancel runs.",
 			getArgumentCompletions(prefix) {
 				if (/^kill\s+/i.test(prefix)) {
 					const value = prefix.trim().slice("kill".length).trim();
@@ -117,7 +129,7 @@ export default function registerSubagentEngine(pi: ExtensionAPI) {
 					},
 					{
 						value: "kill",
-						label: "kill [runId|all]",
+						label: "kill [number|runId|all]",
 						description: "Cancel one run, the only active run, or all active runs",
 					},
 				];
@@ -153,15 +165,53 @@ export default function registerSubagentEngine(pi: ExtensionAPI) {
 				}
 				if (await handleKillCommand(normalizedArgs, ctx)) return;
 				ctx.ui.notify?.(
-					"Usage: /subagent enable|disable|panel|watch [number|runId]|kill [runId|all]",
+					"Usage: /subagent enable|disable|panel|watch [number|runId]|kill [number|runId|all]",
 					"warning",
 				);
 			},
 		});
 	}
 
-	pi.registerTool(buildSubagentToolDefinition(DEFAULT_SUBAGENT_DESCRIPTION, []));
+	if (typeof pi.registerMessageRenderer === "function") {
+		pi.registerMessageRenderer(
+			SUBAGENT_COMPLETION_MESSAGE_TYPE,
+			(message, _options, theme) => {
+				const details = isRecord(message.details) ? message.details : {};
+				const ordinal =
+					typeof details.sessionOrdinal === "number"
+						? ` #${details.sessionOrdinal}`
+						: "";
+				const status =
+					typeof details.status === "string" ? details.status : "completed";
+				const backend =
+					typeof details.backend === "string" ? details.backend : "";
+				const runId = typeof details.runId === "string" ? details.runId : "";
+				const meta = [backend, runId].filter(Boolean).join(" · ");
+				const color = status === "completed" ? "success" : "error";
+				return new Text(
+					`${theme.fg(color, theme.bold(`subagent${ordinal} ${status}`))}${meta ? ` ${theme.fg("muted", `· ${meta}`)}` : ""}`,
+					0,
+					0,
+				);
+			},
+		);
+	}
+
+	pi.registerTool(
+		buildSubagentToolDefinition(DEFAULT_SUBAGENT_DESCRIPTION, [], {
+			messageSender: completionMessageSender(pi),
+		}),
+	);
 	void refreshSubagentCatalog(pi, process.cwd());
+}
+
+function completionMessageSender(
+	pi: ExtensionAPI,
+): SubagentMessageSender | undefined {
+	if (typeof pi.sendMessage !== "function") return undefined;
+	return {
+		sendMessage: (message, options) => pi.sendMessage(message, options),
+	};
 }
 
 const DEFAULT_SUBAGENT_DESCRIPTION = [
@@ -257,7 +307,11 @@ async function refreshSubagentCatalog(
 				: [
 						"When delegating to a subagent, prefer a named profile from the subagent tool description whose purpose matches the task. Never invent profile names. Omit agent to run an unnamed general-purpose worker.",
 					];
-		pi.registerTool(buildSubagentToolDefinition(description, guidelines));
+		pi.registerTool(
+			buildSubagentToolDefinition(description, guidelines, {
+				messageSender: completionMessageSender(pi),
+			}),
+		);
 		state.lastDescription = description;
 	} catch {
 		// Catalog refresh must never break session startup.

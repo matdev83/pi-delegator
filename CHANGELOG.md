@@ -9,6 +9,35 @@
 
 ### Fixed
 
+- Accept session numbers as well as run IDs for every subagent target.
+  `/subagent kill` previously treated a number such as `1` as a literal run
+  ID, and both `kill` and `watch` only looked in the session cwd's runs
+  directory, so runs launched into another worktree were always reported as
+  not found. Targets now resolve within the current session across cwds via
+  the run locator index (foreign-session runs stay hidden), and the tool's
+  lifecycle actions accept a numeric `runId` the same way.
+- Deliver async completion notices to the model. The completion monitor only
+  sent a post-return tool update (which the host never delivers to the LLM)
+  and a user toast, so the main session was never woken. Notices now arrive
+  as a custom `pi.sendMessage` follow-up with the session number, status,
+  and output preview; `async: true` launches notify by default
+  (`onComplete: "detach"` stays silent), delivery is recorded on the run
+  result, and monitors re-arm on session start so runs finishing while Pi
+  was closed still notify once.
+- Show the session number on settled tool rows. Running rows displayed
+  `subagent #N`, but the result row replaced it with a bare status summary
+  that dropped the number entirely. Result rows now prefix the same
+  `subagent #N` identity (an ordinal range for parallel calls), sourced from
+  the persisted session ordinal carried in the tool result details.
+- Restore live progress text for the visible `tmux` and `herdr` backends. Their
+  shared worker script dropped every `message_update` event before writing
+  `pi-events.jsonl`, so the tool row could only ever show elapsed time. Compact
+  text and thinking deltas are now retained (bounded like the headless
+  backend), while cumulative snapshots stay out of the durable artifact.
+- Keep live progress attached to `async` / detached runs. The host's
+  `tool_execution_end` and the launch result were treated as terminal, freezing
+  the row at launch while the durable worker kept running. Progress now settles
+  only when the run itself reports a terminal status.
 - Make `check:panel` deterministic. The panel orders runs by result-file mtime, but
   the fixture seeded runs with real wall-clock writes, so filesystem timestamp
   granularity decided which runs tied and therefore where rows landed. Runs that

@@ -74,6 +74,58 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+/** True when a tool-result `details` payload still represents active runs. */
+export function resultPayloadIsRunning(payload: unknown): boolean {
+	if (!isRecord(payload)) return false;
+	if (isRecord(payload.result) && payload.result.status === "running")
+		return true;
+	return (
+		Array.isArray(payload.results) &&
+		payload.results.some(
+			(entry) => isRecord(entry) && entry.status === "running",
+		)
+	);
+}
+
+/** True when the host's terminal tool result only launched durable runs. */
+export function toolResultIsRunning(result: unknown): boolean {
+	return isRecord(result) && resultPayloadIsRunning(result.details);
+}
+
+/** Custom-message type used to deliver async completion notices to the model. */
+export const SUBAGENT_COMPLETION_MESSAGE_TYPE = "subagent-completed";
+
+export interface SubagentCompletionMessage {
+	customType: typeof SUBAGENT_COMPLETION_MESSAGE_TYPE;
+	content: string;
+	display: boolean;
+	details: unknown;
+}
+
+/** Structural subset of the host `ExtensionAPI` needed for completion notices. */
+export interface SubagentMessageSender {
+	sendMessage?: (
+		message: SubagentCompletionMessage,
+		options?: {
+			triggerTurn?: boolean;
+			deliverAs?: "steer" | "followUp" | "nextTurn";
+		},
+	) => void | Promise<void>;
+}
+
+/**
+ * Whether finishing this run should push a notice into the parent session.
+ * Async launches notify by default; `onComplete: "detach"` is the explicit
+ * fire-and-forget opt-out, while `"notify"` always notifies.
+ */
+export function completionNotificationWanted(input: {
+	async?: boolean;
+	onComplete?: string;
+}): boolean {
+	if (input.onComplete === "detach") return false;
+	return input.onComplete === "notify" || input.async === true;
+}
+
 export function hasAnyKey(
 	input: Record<string, unknown>,
 	keys: readonly string[],

@@ -12,7 +12,7 @@ for (const command of [
 	"/subagent disable",
 	"/subagent panel",
 	"/subagent watch [number|runId]",
-	"/subagent kill [runId]",
+	"/subagent kill [number|runId]",
 	"/subagent kill all",
 ]) {
 	assert.match(readme, new RegExp(command.replace(/[()[\]]/g, "\\$&")));
@@ -27,7 +27,7 @@ assert.match(
 assert.match(readme, /herdr --version/);
 assert.match(readme, /herdr status/);
 assert.match(usage, /pi install git:github\.com\/matdev83\/pi-delegator/);
-assert.match(usage, /\/subagent kill \[runId\|all\]/);
+assert.match(usage, /\/subagent kill \[number\|runId\|all\]/);
 assert.match(usage, /herdr status/);
 assert.match(herdr, /execFileAsync\("herdr", \["status"\]/);
 assert.match(herdr, /timeout: 5000/);

@@ -1,4 +1,5 @@
-import { resolve } from "node:path";
+import { readFile } from "node:fs/promises";
+import { join, resolve } from "node:path";
 import { Type, type TSchema } from "typebox";
 import type {
 	ExtensionAPI,
@@ -48,6 +49,7 @@ import { validateResolveInput } from "../core/validation.ts";
 import {
 	startAsyncParallelSubagentRuns,
 	startAsyncSubagentRun,
+	armCompletionMonitorForRun,
 } from "./async.ts";
 import { interruptRun } from "./interrupt.ts";
 import { reconcileSubagentRun } from "./reconcile.ts";
@@ -75,17 +77,28 @@ import {
 	openSubagentWatch,
 	registerSubagentWatchShortcuts,
 } from "../watch.ts";
+import { listSessionRunRefs } from "../session-runs.ts";
 import { WorkspacePolicyError } from "../workspace/worktree.ts";
 import {
 	SingleLineComponent,
 	HiddenComponent,
 	ProgressLineComponent,
 	subagentNumberSuffix,
+	formatSessionOrdinals,
 	resetWidgetOrdinals,
 	widgetOrdinalFor,
 } from "../core/components.ts";
 import { lifecycleAction, InputValidationError } from "./lifecycle.ts";
-import { TOOL_NAME, isRecord, textResult, type ToolTextContent } from "./tool-contract.ts";
+import {
+	TOOL_NAME,
+	isRecord,
+	resultPayloadIsRunning,
+	textResult,
+	completionNotificationWanted,
+	SUBAGENT_COMPLETION_MESSAGE_TYPE,
+	type SubagentMessageSender,
+	type ToolTextContent,
+} from "./tool-contract.ts";
 import {
 	OUTPUT_PREVIEW_MAX_BYTES,
 	OUTPUT_PREVIEW_TOTAL_MAX_BYTES,
@@ -336,10 +349,28 @@ async function maybeConfirmProjectAgents(
 }
 
 
-async function completionPayload(result: ResultEnvelope, mode: ExecutionMode) {
+async function sessionOrdinalForRun(
+	cwd: string,
+	runsDir: string | undefined,
+	runId: string,
+): Promise<number | undefined> {
+	try {
+		const record = await readRunRecord({ cwd, runsDir, runId });
+		return record?.sessionOrdinal;
+	} catch {
+		return undefined;
+	}
+}
+
+async function completionPayload(result: ResultEnvelope, mode: ExecutionMode, runsDir?: string) {
 	const outputPreview = await readOutputPreview(
 		result.cwd,
 		result.artifacts,
+	);
+	const sessionOrdinal = await sessionOrdinalForRun(
+		result.cwd,
+		runsDir,
+		result.runId,
 	);
 	return {
 		tool: TOOL_NAME,
@@ -347,9 +378,11 @@ async function completionPayload(result: ResultEnvelope, mode: ExecutionMode) {
 		mode,
 		runId: result.runId,
 		attemptId: result.attemptId,
+		...(sessionOrdinal === undefined ? {} : { sessionOrdinal }),
 		backend: result.backend,
 		status: result.status,
 		failureKind: result.failureKind,
+		durationMs: result.durationMs,
 		...(outputPreview === undefined ? {} : outputPreview),
 		artifacts: artifactSummary(result.artifacts),
 	};
@@ -359,24 +392,51 @@ async function notifyCompletion(
 	input: ResolveInput,
 	result: ResultEnvelope,
 	mode: ExecutionMode,
-	onUpdate?: ToolUpdateCallback,
 	ctx?: NotificationContext,
+	sender?: SubagentMessageSender,
 ): Promise<number> {
-	if (input.onComplete !== "notify") return 0;
-	const payload = await completionPayload(result, mode);
+	if (!completionNotificationWanted(input)) return 0;
+	const payload = await completionPayload(result, mode, input.runsDir);
+	const label =
+		payload.sessionOrdinal === undefined
+			? `subagent ${result.runId}/${result.attemptId}`
+			: `subagent #${payload.sessionOrdinal} (${result.runId}/${result.attemptId})`;
 	let updatesSent = 0;
-	try {
-		onUpdate?.({
-			content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
-			details: payload,
-		});
-		if (onUpdate) updatesSent += 1;
-	} catch {
-		// Completion notifications must not change the task result.
+	const sendMessage = sender?.sendMessage ?? ctx?.sendMessage;
+	if (typeof sendMessage === "function") {
+		try {
+			const duration =
+				typeof result.durationMs === "number" && result.durationMs > 0
+					? ` after ${Math.max(1, Math.round(result.durationMs / 1000))}s`
+					: "";
+			const lines = [
+				`Background ${label} ${result.status} via the ${result.backend} backend${duration}.`,
+				...(result.failureKind
+					? [`Failure kind: ${result.failureKind}.`]
+					: []),
+				...(typeof payload.output === "string" && payload.output.trim().length > 0
+					? ["", "Output preview:", payload.output.trim()]
+					: []),
+				"",
+				`Inspect it with subagent {action:"status",runId:"${result.runId}"} or {action:"wait",runId:"${result.runId}"} (the session number also works); do not re-run the task.`,
+			];
+			await sendMessage(
+				{
+					customType: SUBAGENT_COMPLETION_MESSAGE_TYPE,
+					content: lines.join("\n"),
+					display: true,
+					details: payload,
+				},
+				{ triggerTurn: true, deliverAs: "followUp" },
+			);
+			updatesSent += 1;
+		} catch {
+			// Completion notifications must not change the task result.
+		}
 	}
 	try {
 		ctx?.ui?.notify?.(
-			`subagent ${result.runId}/${result.attemptId} ${result.status}`,
+			`${label} ${result.status}`,
 			result.status === "completed" ? "info" : "warning",
 		);
 		if (ctx?.ui?.notify) updatesSent += 1;
@@ -386,9 +446,72 @@ async function notifyCompletion(
 	return updatesSent;
 }
 
+/**
+ * Re-arm completion monitors for this session's durable async runs after a
+ * host restart. Runs that finished while the host was away deliver their
+ * notice once; still-running runs deliver when they finish. The monitor
+ * records `completion.notified` so notices are not repeated.
+ */
+export async function resumePendingCompletionNotifications(
+	sender: SubagentMessageSender | undefined,
+	ctx: unknown,
+): Promise<void> {
+	if (!isRecord(ctx) || typeof ctx.cwd !== "string") return;
+	const sessionId = currentSessionIdFromCtx(
+		ctx as unknown as Parameters<typeof currentSessionIdFromCtx>[0],
+	);
+	if (sessionId === undefined) return;
+	const refs = await listSessionRunRefs(ctx.cwd, sessionId).catch(() => []);
+	for (const ref of refs.slice(-100)) {
+		try {
+			const record = await readRunRecord({
+				cwd: ref.cwd,
+				runsDir: ref.runsDir,
+				runId: ref.runId,
+			});
+			if (record?.latestAttemptId === undefined || record.latestAttemptId === null) continue;
+			const workerRaw = await readFile(
+				join(
+					ref.cwd,
+					ref.runsDir,
+					ref.runId,
+					"attempts",
+					record.latestAttemptId,
+					"worker.json",
+				),
+				"utf8",
+			).catch(() => null);
+			if (workerRaw === null) continue;
+			const parsed: unknown = JSON.parse(workerRaw);
+			const input = isRecord(parsed) && isRecord(parsed.input) ? parsed.input : null;
+			if (input === null) continue;
+			const mode = record.mode === "parallel" ? "parallel" : "single";
+			await armCompletionMonitorForRun({
+				cwd: ref.cwd,
+				runsDir: ref.runsDir,
+				runId: ref.runId,
+				attemptId: record.latestAttemptId,
+				input: input as ResolveInput,
+				mode,
+				onComplete: (completed, completedMode) =>
+					notifyCompletion(
+						input as ResolveInput,
+						completed,
+						completedMode,
+						ctx as NotificationContext,
+						sender,
+					),
+			});
+		} catch {
+			// Resume must never break session startup, nor block other runs.
+		}
+	}
+}
+
 export function buildSubagentToolDefinition(
 	description: string,
 	promptGuidelines: string[],
+	definitionOptions?: { messageSender?: SubagentMessageSender },
 ): ToolDefinition {
 	return {
 		name: TOOL_NAME,
@@ -666,7 +789,9 @@ export function buildSubagentToolDefinition(
 					: isRecord(payload)
 						? payload.status
 					: undefined;
-			if (!options.isPartial && context?.toolCallId) {
+			const runningLaunch =
+				!result.isError && resultPayloadIsRunning(payload);
+			if (!options.isPartial && context?.toolCallId && !runningLaunch) {
 				const terminalStatus =
 					settledStatus === "failed" ||
 					settledStatus === "cancelled" ||
@@ -687,7 +812,62 @@ export function buildSubagentToolDefinition(
 					settledStatus === "not-found"
 					? "error"
 					: "success";
-			return new SingleLineComponent(theme.fg(color, summary));
+			const ordinalSuffix = (): string => {
+				const fromNumbers = (value: unknown): number[] | undefined => {
+					if (typeof value !== "number" || !Number.isInteger(value) || value < 1)
+						return undefined;
+					return [value];
+				};
+				if (isRecord(payload)) {
+					if (Array.isArray(payload.sessionOrdinals)) {
+						const ordinals = payload.sessionOrdinals.flatMap(
+							(value) => fromNumbers(value) ?? [],
+						);
+						if (ordinals.length > 0) return formatSessionOrdinals(ordinals);
+					}
+					const direct =
+						fromNumbers(payload.sessionOrdinal) ??
+						fromNumbers(isRecord(payload.result) ? payload.result.sessionOrdinal : undefined) ??
+						fromNumbers(isRecord(payload.snapshot) ? payload.snapshot.sessionOrdinal : undefined) ??
+						fromNumbers(
+							isRecord(payload.waited) && isRecord(payload.waited.snapshot)
+								? payload.waited.snapshot.sessionOrdinal
+								: undefined,
+						);
+					if (direct !== undefined) return formatSessionOrdinals(direct);
+					if (Array.isArray(payload.results)) {
+						const ordinals = payload.results.flatMap((entry) =>
+							isRecord(entry) ? (fromNumbers(entry.sessionOrdinal) ?? []) : [],
+						);
+						if (ordinals.length > 0) return formatSessionOrdinals(ordinals);
+					}
+				}
+				const progress = context?.toolCallId
+					? getProgress(context.toolCallId)
+					: undefined;
+				const progressOrdinals =
+					progress?.sessionOrdinals ??
+					(progress?.sessionOrdinal === undefined
+						? undefined
+						: [progress.sessionOrdinal]);
+				if (progressOrdinals !== undefined && progressOrdinals.length > 0)
+					return formatSessionOrdinals(progressOrdinals);
+				const isRunPayload = !(
+					isRecord(payload) &&
+					typeof payload.action === "string" &&
+					payload.action !== "run"
+				);
+				if (isRunPayload) {
+					const widgetOrdinal = widgetOrdinalFor(context?.toolCallId);
+					if (widgetOrdinal !== undefined)
+						return formatSessionOrdinals([widgetOrdinal]);
+				}
+				return "";
+			};
+			const numberSuffix = ordinalSuffix();
+			const displaySummary =
+				numberSuffix === "" ? summary : `subagent${numberSuffix} · ${summary}`;
+			return new SingleLineComponent(theme.fg(color, displaySummary));
 		},
 		async execute(...executeArgs: unknown[]) {
 			const { params, toolCallId, signal, onUpdate, ctx } =
@@ -780,29 +960,44 @@ export function buildSubagentToolDefinition(
 										validation.input,
 										completed,
 										completedMode,
-										onUpdate,
 										ctx as NotificationContext,
+										definitionOptions?.messageSender,
 									),
 								onRunStarted,
 							)
 						: await runParallelSubagentTasks(validation.input, runCwd, signal, {
 								onRunStarted,
 							});
-					const runs = await compactResults(parallel.results);
+					const compactRuns = await compactResults(parallel.results);
+					const ordinals = await Promise.all(
+						parallel.results.map((entry) =>
+							sessionOrdinalForRun(entry.cwd, validation.input.runsDir, entry.runId),
+						),
+					);
+					const runs = compactRuns.map((entry, index) =>
+						ordinals[index] === undefined
+							? entry
+							: { ...entry, sessionOrdinal: ordinals[index] },
+					);
+					const sessionOrdinals = ordinals.filter(
+						(value): value is number => value !== undefined,
+					);
 					const failed =
 						!asyncRequested &&
 						(parallel.failFastTriggered ||
 							parallel.results.some((result) => result.status !== "completed"));
+					const parallelStatus = failed
+						? "failed"
+						: asyncRequested
+							? "running"
+							: "completed";
 					return textResult(
 						{
 							tool: TOOL_NAME,
 							mode: "parallel",
-							status: failed
-								? "failed"
-								: asyncRequested
-									? "running"
-									: "completed",
+							status: parallelStatus,
 							runIds: parallel.runIds,
+							...(sessionOrdinals.length > 0 ? { sessionOrdinals } : {}),
 							concurrencyLimit: parallel.concurrency,
 							totalTasks: parallel.totalTasks,
 							startedCount: parallel.startedCount,
@@ -811,7 +1006,12 @@ export function buildSubagentToolDefinition(
 							runs,
 						},
 						failed,
-						{ results: parallel.results, resolved },
+						{
+							results: parallel.results,
+							resolved,
+							status: parallelStatus,
+							...(sessionOrdinals.length > 0 ? { sessionOrdinals } : {}),
+						},
 					);
 				}
 
@@ -827,11 +1027,27 @@ export function buildSubagentToolDefinition(
 								validation.input,
 								completed,
 								completedMode,
-								onUpdate,
 								ctx as NotificationContext,
+								definitionOptions?.messageSender,
 							),
 					});
-					return textResult(await compactResult(result), false, { result, resolved });
+					const sessionOrdinal = await sessionOrdinalForRun(
+						result.cwd,
+						validation.input.runsDir,
+						result.runId,
+					);
+					const compact = await compactResult(result);
+					return textResult(
+						sessionOrdinal === undefined
+							? compact
+							: { ...compact, sessionOrdinal },
+						false,
+						{
+							result,
+							resolved,
+							...(sessionOrdinal === undefined ? {} : { sessionOrdinal }),
+						},
+					);
 				}
 
 				const result = await runSubagentTask({
@@ -840,10 +1056,22 @@ export function buildSubagentToolDefinition(
 					signal,
 					onRunStarted,
 				});
+				const sessionOrdinal = await sessionOrdinalForRun(
+					result.cwd,
+					validation.input.runsDir,
+					result.runId,
+				);
+				const compact = await compactResult(result);
 				return textResult(
-					await compactResult(result),
+					sessionOrdinal === undefined
+						? compact
+						: { ...compact, sessionOrdinal },
 					result.status !== "completed",
-					{ result, resolved },
+					{
+						result,
+						resolved,
+						...(sessionOrdinal === undefined ? {} : { sessionOrdinal }),
+					},
 				);
 			} catch (error) {
 				const message = error instanceof Error ? error.message : String(error);
@@ -895,9 +1123,14 @@ export type {
 export {
 	TOOL_NAME,
 	isRecord,
+	resultPayloadIsRunning,
+	toolResultIsRunning,
 	textResult,
 	displayText,
 	addOutputPreview,
+	completionNotificationWanted,
+	SUBAGENT_COMPLETION_MESSAGE_TYPE,
+	type SubagentMessageSender,
 } from "./tool-contract.ts";
 export {
 	activeSessionRuns,

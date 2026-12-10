@@ -27,6 +27,7 @@ import { readLiveTranscriptEvents } from "./live-transcript.ts";
 import { clip, stripAnsi } from "./core/text-width.ts";
 import { isEscapeKey, isArrowKey } from "./core/keyboard.ts";
 import { nowMs, fmtAge, fmtDuration } from "./core/formatters.ts";
+import { readJson, resolveSessionRunTarget } from "./session-runs.ts";
 
 const WATCH_REFRESH_MS = 1_000;
 const RUNS_DIR = ".pi/agent/runs";
@@ -72,6 +73,8 @@ type TranscriptItem =
 
 interface WatchRun extends LiveProgress {
 	dir: string;
+	cwd?: string;
+	runsDir?: string;
 	task: string;
 	outputTail: string[];
 	transcript: TranscriptItem[];
@@ -186,14 +189,26 @@ async function openSubagentWatchTarget(
 		return;
 	}
 	const explicitRunId = numericTarget === null && selector !== LATEST_TARGET;
-	let runs = await listSessionRuns(cwd, sessionId, "oldest");
-	if (runs.length === 0 && sessionId !== undefined && !explicitRunId) {
-		// A run can predate session metadata propagation or come from a host
-		// compatibility path. Fall back to cwd rather than making the shortcut
-		// appear dead.
-		runs = await listSessionRuns(cwd, undefined, "oldest");
-	}
-	if (runs.length === 0) {
+	const selectorTarget =
+		selector === LATEST_TARGET
+			? "latest"
+			: numericTarget !== null
+				? numericTarget
+				: targetText;
+	const resolution = await resolveSessionRunTarget(
+		cwd,
+		sessionId,
+		selectorTarget,
+	);
+	const notifyNotFound = (level: "info" | "warning"): void => {
+		ctx.ui.notify?.(
+			explicitRunId
+				? `Subagent run ${targetText} was not found in this session.`
+				: `Subagent #${numericTarget} was not found in this session.`,
+			level,
+		);
+	};
+	if (!resolution.hasAnyRuns) {
 		ctx.ui.notify?.(
 			explicitRunId
 				? `Subagent run ${targetText} was not found in this session.`
@@ -202,31 +217,32 @@ async function openSubagentWatchTarget(
 		);
 		return;
 	}
-	const targetIndex =
-		selector === LATEST_TARGET
-			? runs.length - 1
-			: explicitRunId
-				? runs.findIndex((run) => run.runId === targetText)
-				: runs.findIndex(
-						(run, index) =>
-							run.sessionOrdinal === numericTarget ||
-							(run.sessionOrdinal === undefined && index + 1 === numericTarget),
-					);
-	if (targetIndex < 0) {
-		ctx.ui.notify?.(
-			explicitRunId
-				? `Subagent run ${targetText} was not found in this session.`
-				: `Subagent #${numericTarget} was not found in this session.`,
-			"info",
-		);
+	if (resolution.target === null) {
+		notifyNotFound("info");
 		return;
 	}
-	const target = runs[targetIndex]!;
-	const number = target.sessionOrdinal ?? targetIndex + 1;
+	const { ref, number } = resolution.target;
+	const record = await readJson(
+		join(ref.cwd, ref.runsDir, ref.runId, "run.json"),
+	);
+	if (record === null || typeof record !== "object") {
+		notifyNotFound("info");
+		return;
+	}
+	const target = await loadRunProgress(
+		ref.cwd,
+		record as Record<string, unknown>,
+		ref.runId,
+		ref.runsDir,
+	);
+	if (target === null) {
+		notifyNotFound("info");
+		return;
+	}
 	await ctx.ui.custom<void>(
 		(tui: unknown, theme: unknown, _keybindings: unknown, done: () => void) =>
 			new SubagentWatch(
-				cwd,
+				ref.cwd,
 				theme as WatchTheme,
 				tui as WatchTui & TUI,
 				done,
@@ -304,19 +320,12 @@ export async function listSessionRuns(
 	return order === "oldest" ? runs : runs.reverse();
 }
 
-async function readJson(file: string): Promise<unknown> {
-	try {
-		return JSON.parse(await readFile(file, "utf8"));
-	} catch {
-		return null;
-	}
-}
-
 /** Build a WatchRun from a run.json record (reading attempt progress). */
 async function loadRunProgress(
 	cwd: string,
 	record: Record<string, unknown>,
 	dir: string,
+	runsDir: string = RUNS_DIR,
 ): Promise<WatchRun | null> {
 	const startedAt = Date.parse(
 		typeof record.startedAt === "string" ? record.startedAt : "",
@@ -326,7 +335,7 @@ async function loadRunProgress(
 		typeof record.latestAttemptId === "string"
 			? record.latestAttemptId
 			: null;
-	const runDir = join(cwd, RUNS_DIR, dir);
+	const runDir = join(cwd, runsDir, dir);
 	let lastActivityAt = startedAt;
 	let lastLine = "";
 	let outputTail: string[] = [];
@@ -372,6 +381,8 @@ async function loadRunProgress(
 	const runId = typeof record.runId === "string" ? record.runId : dir;
 	return {
 		dir,
+		cwd,
+		runsDir,
 		runId,
 		attemptId: latestAttemptId,
 		backend: typeof record.backend === "string" ? record.backend : "",
@@ -731,11 +742,13 @@ export class SubagentWatch implements Component {
 	}
 
 	private async reload(): Promise<WatchRun | null> {
+		const runCwd = this.run.cwd ?? this.cwd;
+		const runsDir = this.run.runsDir ?? RUNS_DIR;
 		const raw = await readJson(
-			join(this.cwd, RUNS_DIR, this.run.dir, "run.json"),
+			join(runCwd, runsDir, this.run.dir, "run.json"),
 		);
 		if (raw === null || typeof raw !== "object") return null;
-		return loadRunProgress(this.cwd, raw as Record<string, unknown>, this.run.dir);
+		return loadRunProgress(runCwd, raw as Record<string, unknown>, this.run.dir, runsDir);
 	}
 
 	render(width: number): string[] {
@@ -858,7 +871,7 @@ export class SubagentWatch implements Component {
 				{ showImages: false },
 				undefined,
 				this.tui,
-				this.cwd,
+				this.run.cwd ?? this.cwd,
 			);
 			component.markExecutionStarted();
 			if (item.result !== undefined) {

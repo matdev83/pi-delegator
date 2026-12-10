@@ -1,6 +1,7 @@
 import { discoverSubagentCatalog, catalogEntries } from "../catalog.ts";
 import { resolveRunRef, listRunLocators } from "./run-ref.ts";
 import { listSessionRuns } from "../watch.ts";
+import { resolveSessionRunTarget } from "../session-runs.ts";
 import { getRunStatus, getRunLogs, waitForRun } from "./status.ts";
 import { readRunRecord, setRunDependency, appendRunEvent } from "../artifacts/index.ts";
 import { interruptRun } from "./interrupt.ts";
@@ -82,6 +83,9 @@ export async function lifecycleAction(
 			);
 			runs = scoped.slice(0, limit).map((run) => ({
 				runId: run.runId,
+				...(run.sessionOrdinal === undefined
+					? {}
+					: { sessionOrdinal: run.sessionOrdinal }),
 				attemptId: run.attemptId,
 				status: run.status,
 				backend: run.backend,
@@ -154,12 +158,30 @@ export async function lifecycleAction(
 		throw new InputValidationError(
 			"attemptId must contain only letters, numbers, dots, underscores, or dashes.",
 		);
+	const requestedCwd = optionalString(raw.cwd, "cwd");
+	const requestedRunsDir = optionalString(raw.runsDir, "runsDir");
+	let effectiveRunId = runId;
+	let refCwd = requestedCwd;
+	let refRunsDir = requestedRunsDir;
+	if (/^[0-9]+$/.test(runId)) {
+		const ordinal = Number(runId);
+		if (!Number.isSafeInteger(ordinal) || ordinal < 1)
+			throw new InputValidationError("runId numeric subagent number must be a positive integer.");
+		const resolution = await resolveSessionRunTarget(cwd, parentSessionId, ordinal);
+		if (resolution.target === null)
+			throw new InputValidationError(
+				`No subagent #${ordinal} found in this session. Use action:"runs" to list runs, or pass a runId.`,
+			);
+		effectiveRunId = resolution.target.ref.runId;
+		refCwd = resolution.target.ref.cwd;
+		refRunsDir = resolution.target.ref.runsDir;
+	}
 	const ref = await resolveRunRef(
 		{
-			cwd: optionalString(raw.cwd, "cwd"),
-			runId,
+			cwd: refCwd,
+			runId: effectiveRunId,
 			attemptId,
-			runsDir: optionalString(raw.runsDir, "runsDir"),
+			runsDir: refRunsDir,
 		},
 		cwd,
 	);
@@ -172,7 +194,7 @@ export async function lifecycleAction(
 				tool: TOOL_NAME,
 				action,
 				status: notFound ? "not-found" : snapshot.status,
-				...(notFound ? { error: `No run found with id: ${runId}` } : {}),
+				...(notFound ? { error: `No run found with id: ${effectiveRunId}` } : {}),
 				snapshot,
 			},
 			notFound,
@@ -188,7 +210,7 @@ export async function lifecycleAction(
 				tool: TOOL_NAME,
 				action,
 				status: notFound ? "not-found" : snapshot.status,
-				...(notFound ? { error: `No run found with id: ${runId}` } : {}),
+				...(notFound ? { error: `No run found with id: ${effectiveRunId}` } : {}),
 				snapshot,
 			},
 			notFound,
@@ -204,7 +226,7 @@ export async function lifecycleAction(
 					tool: TOOL_NAME,
 					action,
 					status: "not-found",
-					error: `No run found with id: ${runId}`,
+					error: `No run found with id: ${effectiveRunId}`,
 					snapshot: null,
 				},
 				true,
@@ -245,7 +267,7 @@ export async function lifecycleAction(
 		}
 		const interrupted = await interruptRun({
 			cwd: ref.cwd,
-			runId,
+			runId: effectiveRunId,
 			runsDir: ref.runsDir,
 			attemptId: ref.attemptId,
 			reason: optionalString(raw.reason, "reason"),

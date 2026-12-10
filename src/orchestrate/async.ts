@@ -31,6 +31,7 @@ import {
 	type ParallelRunResult,
 } from "./run.ts";
 import { writeRunLocator } from "./run-ref.ts";
+import { completionNotificationWanted } from "./tool-contract.ts";
 import { readRunResult, waitForRun } from "./status.ts";
 
 export interface StartAsyncSubagentRunOptions {
@@ -85,16 +86,24 @@ function sandboxEnabled(input: ResolveInput): boolean {
 	return Boolean(input.sandbox);
 }
 
+const armedCompletionMonitors = new Set<string>();
+
 function armCompletionMonitor(
-	options: StartAsyncSubagentRunOptions & {
+	options: Omit<StartAsyncSubagentRunOptions, "backend"> & {
 		runId: string;
 		attemptId: string;
 		mode: ExecutionMode;
 		store: Awaited<ReturnType<typeof createAttemptArtifactStore>>;
 	},
 ): void {
-	if (options.onComplete === undefined || options.input.onComplete !== "notify")
+	if (
+		options.onComplete === undefined ||
+		!completionNotificationWanted(options.input)
+	)
 		return;
+	const monitorKey = `${options.cwd}\u0000${options.input.runsDir ?? ""}\u0000${options.runId}\u0000${options.attemptId}`;
+	if (armedCompletionMonitors.has(monitorKey)) return;
+	armedCompletionMonitors.add(monitorKey);
 	void (async () => {
 		const waited = await waitForRun({
 			cwd: options.cwd,
@@ -112,6 +121,7 @@ function armCompletionMonitor(
 			attemptId: options.attemptId,
 		});
 		if (result === null) return;
+		if (result.completion?.notified === true) return;
 		const updatesSent = await options.onComplete!(result, options.mode);
 		const completed = await options.store.writeResult({
 			...result,
@@ -129,7 +139,43 @@ function armCompletionMonitor(
 			},
 			completed,
 		);
-	})().catch(() => undefined);
+	})()
+		.catch(() => undefined)
+		.finally(() => {
+			armedCompletionMonitors.delete(monitorKey);
+		});
+}
+
+/**
+ * Re-arm the completion monitor for a durable run after a host restart. The
+ * monitor delivers the notice once the run reaches a terminal state (or
+ * immediately when it already has) and records `completion.notified` so a
+ * later resume does not deliver it twice.
+ */
+export async function armCompletionMonitorForRun(options: {
+	cwd: string;
+	runsDir?: string;
+	runId: string;
+	attemptId: string;
+	input: ResolveInput;
+	mode: ExecutionMode;
+	onComplete: NonNullable<StartAsyncSubagentRunOptions["onComplete"]>;
+}): Promise<void> {
+	const store = await createAttemptArtifactStore({
+		cwd: options.cwd,
+		runsDir: options.runsDir,
+		runId: options.runId,
+		attemptId: options.attemptId,
+	});
+	armCompletionMonitor({
+		input: { ...options.input, runsDir: options.runsDir ?? options.input.runsDir },
+		cwd: options.cwd,
+		onComplete: options.onComplete,
+		runId: options.runId,
+		attemptId: options.attemptId,
+		mode: options.mode,
+		store,
+	});
 }
 
 function workerPath(): string {

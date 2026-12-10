@@ -59,18 +59,24 @@ export class ProgressLineComponent {
 	}
 }
 
-export function subagentNumberSuffix(progress: LiveProgress | undefined): string {
-	const ordinals = progress?.sessionOrdinals ??
-		(progress?.sessionOrdinal === undefined ? [] : [progress.sessionOrdinal]);
-	if (ordinals.length === 0) return "";
-	if (ordinals.length === 1) return ` #${ordinals[0]}`;
-	const sorted = [...ordinals].sort((a, b) => a - b);
+export function formatSessionOrdinals(ordinals: readonly number[]): string {
+	const sorted = [...new Set(ordinals)]
+		.filter((value) => Number.isInteger(value) && value > 0)
+		.sort((a, b) => a - b);
+	if (sorted.length === 0) return "";
+	if (sorted.length === 1) return ` #${sorted[0]}`;
 	const consecutive = sorted.every(
 		(value, index) => index === 0 || value === sorted[index - 1]! + 1,
 	);
 	return consecutive
 		? ` #${sorted[0]}–#${sorted.at(-1)}`
 		: ` ${sorted.map((value) => `#${value}`).join(",")}`;
+}
+
+export function subagentNumberSuffix(progress: LiveProgress | undefined): string {
+	const ordinals = progress?.sessionOrdinals ??
+		(progress?.sessionOrdinal === undefined ? [] : [progress.sessionOrdinal]);
+	return formatSessionOrdinals(ordinals);
 }
 
 export function resetWidgetOrdinals(): void {
