@@ -23,6 +23,7 @@ import { readDelegatorEnv } from "../core/env.ts";
 import { assertSafeId } from "../core/identifiers.ts";
 import type {
 	ArtifactRef,
+	CompletionMetadata,
 	ResultEnvelope,
 	ResultTmuxMetadata,
 	ResultHerdrMetadata,
@@ -113,6 +114,14 @@ export interface RunRecord {
 	activeAttemptId: string | null;
 	latestAttemptId: string | null;
 	attempts: RunAttemptRecord[];
+	/**
+	 * Async completion-notice state recorded at launch (`notified: false`
+	 * while pending). Absent on runs launched before this marker existed;
+	 * resume must not infer a pending notice for those. The terminal worker
+	 * overwrites result.json without this field, so the run record (which
+	 * registry updates spread-preserve) is its durable home.
+	 */
+	completion?: CompletionMetadata;
 	interrupt?: {
 		requestedAt: string;
 		signal: NodeJS.Signals;
@@ -161,6 +170,7 @@ export interface BeginRunOptions extends RunRef {
 	dependency?: AsyncDependency | null;
 	correlationId?: string;
 	parentSessionId?: string;
+	completion?: CompletionMetadata;
 	activeAttemptId?: string | null;
 	attempts?: Array<
 		Pick<RunAttemptRecord, "attemptId"> & Partial<RunAttemptRecord>
@@ -727,6 +737,9 @@ export async function beginRunRecord(
 							? {}
 							: { parentSessionId: options.parentSessionId }),
 						...(sessionOrdinal === undefined ? {} : { sessionOrdinal }),
+						...(options.completion === undefined
+							? {}
+							: { completion: options.completion }),
 						mode: options.mode,
 						status: attempts.length > 0 ? aggregate.status : "pending",
 						failureKind: attempts.length > 0 ? aggregate.failureKind : null,
@@ -752,6 +765,9 @@ export async function beginRunRecord(
 						options.parentSessionId !== undefined
 							? { parentSessionId: options.parentSessionId }
 							: {}),
+						...(options.completion === undefined
+							? {}
+							: { completion: options.completion }),
 						mode: existing.mode ?? options.mode,
 						backend: existing.backend ?? options.backend,
 						dependency: existing.dependency ?? options.dependency ?? null,
@@ -949,6 +965,23 @@ export async function finishAttemptFromResult(
 		tmux: result.tmux,
 		herdr: result.herdr,
 		activate: true,
+	});
+}
+
+/** Record async completion-notice delivery on the run record. */
+export async function markRunCompletionNotified(
+	ref: RunRef,
+	completion: CompletionMetadata,
+): Promise<RunRecord> {
+	return await withRunMutation(ref, async (existing) => {
+		if (existing === null)
+			throw new Error(`No run found with id: ${ref.runId}`);
+		const record: RunRecord = {
+			...existing,
+			completion,
+			updatedAt: new Date().toISOString(),
+		};
+		return { record, value: record };
 	});
 }
 

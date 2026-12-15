@@ -1,5 +1,5 @@
 // Smoke test for the watch modal: listSessionRuns + SubagentWatch render.
-import { mkdirSync, writeFileSync, mkdtempSync } from "node:fs";
+import { appendFileSync, mkdirSync, writeFileSync, mkdtempSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { createJiti } from "jiti";
@@ -165,5 +165,74 @@ check(
 	JSON.stringify(newest.map((run) => run.sessionOrdinal)) === "[3,2,1]",
 	JSON.stringify(newest.map((run) => run.sessionOrdinal)),
 );
+// Sparse / malformed persisted transcripts must never crash render: compact
+// events drop block-start events, so a retained delta can reference index 1
+// (or an implausible index) with no placeholder block, and message content
+// can contain null/non-record/text-less entries. The host component
+// dereferences content[i].type unguarded, so any hole is a TUI crash.
+{
+	const sparseRunId = "run_watch_sparse";
+	const sparseAttemptId = "attempt_watch_sparse";
+	const sparseRunDir = join(runsDir, sparseRunId);
+	const sparseAttemptDir = join(sparseRunDir, "attempts", sparseAttemptId);
+	mkdirSync(sparseAttemptDir, { recursive: true });
+	writeFileSync(
+		join(sparseRunDir, "run.json"),
+		JSON.stringify({
+			schemaVersion: 2, runId: sparseRunId, mode: "single", status: "running",
+			backend: "headless", parentSessionId: "session-abc", sessionOrdinal: 4,
+			startedAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
+			completedAt: null, latestAttemptId: sparseAttemptId, attempts: [],
+		}),
+	);
+	writeFileSync(
+		join(sparseAttemptDir, "worker.json"),
+		JSON.stringify({ input: { task: "sparse transcript" }, cwd }),
+	);
+	const sparseEventsPath = join(sparseAttemptDir, "pi-events.jsonl");
+	writeFileSync(
+		sparseEventsPath,
+		[
+			{ type: "message_start", message: { role: "assistant", content: [] } },
+			{ type: "message_update", assistantMessageEvent: { type: "text_delta", contentIndex: 1, delta: "gap text at index one" } },
+			{ type: "message_update", assistantMessageEvent: { type: "thinking_delta", contentIndex: 0, delta: "early thinking" } },
+			{ type: "message_update", assistantMessageEvent: { type: "text_delta", contentIndex: 99999, delta: " huge index tail" } },
+			{ type: "message_update", assistantMessageEvent: { type: "text_delta", contentIndex: -3, delta: " negative index tail" } },
+			{ type: "message_start", message: { role: "assistant", content: [null, "junk", { type: "text" }, { type: "thinking", thinking: 42 }, { nope: true }, { type: "text", text: "survivor text" }] } },
+			{ type: "message_update", assistantMessageEvent: { type: "text_delta", contentIndex: 5, delta: " appended survivor" } },
+		]
+			.map((event) => JSON.stringify(event))
+			.join("\n") + "\n",
+	);
+	const sparseRuns = await watch.listSessionRuns(cwd, "session-abc", "oldest");
+	const sparseRun = sparseRuns.find((run) => run.runId === sparseRunId);
+	check("sparse transcript run is listed", sparseRun !== undefined);
+	const sparseModal = new watch.SubagentWatch(cwd, theme, tui, () => {}, sparseRun, 4);
+	let sparseText = "";
+	let sparseError = null;
+	try {
+		sparseText = sparseModal.render(80).join("\n") + sparseModal.render(80).join("\n");
+	} catch (error) {
+		sparseError = error;
+	}
+	check("sparse/huge/malformed transcript renders without throwing", sparseError === null, String(sparseError));
+	check("gap-index text is shown", sparseText.includes("gap text at index one"));
+	check("thinking at index 0 is shown", sparseText.includes("early thinking"));
+	check("huge-index delta is merged, not holified", sparseText.includes("huge index tail"));
+	check("negative-index delta is merged", sparseText.includes("negative index tail"));
+	check("malformed-block survivor text is shown", sparseText.includes("survivor text"));
+	check("delta past malformed blocks is shown", sparseText.includes("appended survivor"));
+	appendFileSync(
+		sparseEventsPath,
+		JSON.stringify({ type: "message_update", assistantMessageEvent: { type: "text_delta", contentIndex: 5, delta: " cache-busted tail" } }) + "\n",
+	);
+	await sparseModal.refresh();
+	check(
+		"persisted transcript cache sees appended events",
+		sparseModal.render(80).join("\n").includes("cache-busted tail"),
+	);
+	sparseModal.dispose();
+}
+
 console.log(`\n${results.filter(r => r.ok).length}/${results.length} passed`);
 process.exit(results.some(r => !r.ok) ? 1 : 0);

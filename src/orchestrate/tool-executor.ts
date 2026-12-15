@@ -59,7 +59,12 @@ import {
 	runParallelSubagentTasks,
 	runSubagentTask,
 } from "./run.ts";
-import { getRunLogs, getRunStatus, waitForRun } from "./status.ts";
+import {
+	getRunLogs,
+	getRunStatus,
+	isTerminalStatus,
+	waitForRun,
+} from "./status.ts";
 import { showSubagentPanel } from "../panel.ts";
 import {
 	attachProgress,
@@ -448,9 +453,14 @@ async function notifyCompletion(
 
 /**
  * Re-arm completion monitors for this session's durable async runs after a
- * host restart. Runs that finished while the host was away deliver their
- * notice once; still-running runs deliver when they finish. The monitor
- * records `completion.notified` so notices are not repeated.
+ * host restart. Still-running runs always re-arm and deliver when they
+ * finish. A run that is already terminal only (re)delivers when its launch
+ * recorded a pending marker (`completion.notified === false` on the run
+ * record): runs finished before that marker existed, synchronously
+ * delivered runs, and detached runs have no marker, and resurrecting them
+ * on session start would spam long-gone completions into the resumed
+ * session. Delivery records `completion.notified` on both the result and
+ * the run record so notices are not repeated.
  */
 export async function resumePendingCompletionNotifications(
 	sender: SubagentMessageSender | undefined,
@@ -470,6 +480,11 @@ export async function resumePendingCompletionNotifications(
 				runId: ref.runId,
 			});
 			if (record?.latestAttemptId === undefined || record.latestAttemptId === null) continue;
+			if (
+				isTerminalStatus(record.status) &&
+				record.completion?.notified !== false
+			)
+				continue;
 			const workerRaw = await readFile(
 				join(
 					ref.cwd,

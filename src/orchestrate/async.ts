@@ -11,6 +11,7 @@ import {
 	createAttemptId,
 	createRunId,
 	finishAttemptFromResult,
+	markRunCompletionNotified,
 	updateAttemptProcess,
 	type ResultEnvelope,
 } from "../artifacts/index.ts";
@@ -138,6 +139,18 @@ function armCompletionMonitor(
 				runId: options.runId,
 			},
 			completed,
+		);
+		await markRunCompletionNotified(
+			{
+				cwd: options.cwd,
+				runsDir: options.input.runsDir,
+				runId: options.runId,
+			},
+			completed.completion ?? {
+				onComplete: options.input.onComplete ?? null,
+				notified: true,
+				updatesSent,
+			},
 		);
 	})()
 		.catch(() => undefined)
@@ -333,6 +346,15 @@ export async function startAsyncSubagentRun(
 		dependency,
 		correlationId: input.correlationId,
 		parentSessionId: input.parentSessionId,
+		...(completionNotificationWanted(input)
+			? {
+					completion: {
+						onComplete: input.onComplete ?? null,
+						notified: false,
+						updatesSent: 0,
+					},
+				}
+			: {}),
 		activeAttemptId: attemptId,
 		attempts: [
 			{
