@@ -62,6 +62,7 @@ async function seedRun(cwd, runId, attemptId, options = {}) {
 			schemaVersion: 2, runId, mode: "single", status, backend: "headless",
 			parentSessionId: options.parentSessionId ?? SESSION,
 			...(options.sessionOrdinal === undefined ? {} : { sessionOrdinal: options.sessionOrdinal }),
+			...(options.recordCompletion === undefined ? {} : { completion: options.recordCompletion }),
 			cwd, runsDir: ".pi/agent/runs", startedAt, updatedAt: startedAt,
 			completedAt: status === "running" ? null : new Date().toISOString(),
 			activeAttemptId: status === "running" ? attemptId : null,
@@ -250,6 +251,23 @@ async function runCommand(args) {
 		sessionOrdinal: 3,
 		log: "async notice output",
 		workerInput: { async: true, task: "notice task" },
+		// Launch recorded the pending marker on the run record (current code).
+		recordCompletion: { onComplete: null, notified: false, updatesSent: 0 },
+	});
+	await seedRun(worktreeCwd, "run_async_old", "attempt_async_old", {
+		status: "completed",
+		sessionOrdinal: 6,
+		log: "long-gone output",
+		workerInput: { async: true, task: "old task" },
+		// No launch marker and no result completion: a run finished long
+		// before pending markers existed. Resume must never resurrect it.
+	});
+	await seedRun(worktreeCwd, "run_async_recorded", "attempt_async_recorded", {
+		status: "completed",
+		sessionOrdinal: 7,
+		workerInput: { async: true, task: "already recorded" },
+		recordCompletion: { onComplete: null, notified: false, updatesSent: 0 },
+		completion: { onComplete: null, notified: true, updatesSent: 1 },
 	});
 	await seedRun(worktreeCwd, "run_async_detached", "attempt_async_detached", {
 		status: "completed",
@@ -288,10 +306,59 @@ async function runCommand(args) {
 		"utf8",
 	));
 	assert.equal(resultAfter.completion?.notified, true, "delivery is recorded on the run result");
+	let recordAfter = null;
+	const recordDeadline = Date.now() + 10_000;
+	while (Date.now() < recordDeadline) {
+		recordAfter = JSON.parse(await readFile(
+			join(worktreeCwd, ".pi/agent/runs/run_async_notice/run.json"),
+			"utf8",
+		));
+		if (recordAfter.completion?.notified === true) break;
+		await sleep(50);
+	}
+	assert.equal(recordAfter?.completion?.notified, true, "delivery is recorded on the run record");
 
 	await resumePendingCompletionNotifications(sender, ctx);
 	await sleep(750);
-	assert.equal(sent.length, 1, "resume does not redeliver recorded or detached notices");
+	assert.equal(sent.length, 1, "resume does not redeliver recorded, detached, or long-gone (markerless) notices");
+
+	// A still-running legacy run (no launch marker) re-arms on resume and
+	// delivers when it actually finishes during this host's life.
+	await seedRun(worktreeCwd, "run_async_running", "attempt_async_running", {
+		status: "running",
+		sessionOrdinal: 8,
+		log: "running output",
+		workerInput: { async: true, task: "still running task" },
+	});
+	await resumePendingCompletionNotifications(sender, ctx);
+	await sleep(750);
+	assert.equal(sent.length, 1, "still-running run does not notify before it finishes");
+	const runningAttemptDir = join(worktreeCwd, ".pi/agent/runs/run_async_running/attempts/attempt_async_running");
+	const finishedResult = JSON.parse(await readFile(join(runningAttemptDir, "result.json"), "utf8"));
+	finishedResult.status = "completed";
+	finishedResult.completedAt = new Date().toISOString();
+	finishedResult.exitCode = 0;
+	await writeFile(join(runningAttemptDir, "result.json"), `${JSON.stringify(finishedResult, null, 2)}\n`);
+	const runningRecord = JSON.parse(await readFile(join(worktreeCwd, ".pi/agent/runs/run_async_running/run.json"), "utf8"));
+	runningRecord.status = "completed";
+	runningRecord.completedAt = new Date().toISOString();
+	runningRecord.activeAttemptId = null;
+	runningRecord.attempts[0].status = "completed";
+	runningRecord.attempts[0].completedAt = runningRecord.completedAt;
+	await writeFile(join(worktreeCwd, ".pi/agent/runs/run_async_running/run.json"), `${JSON.stringify(runningRecord, null, 2)}\n`);
+	const runningDeadline = Date.now() + 10_000;
+	while (Date.now() < runningDeadline && sent.length === 1) await sleep(50);
+	assert.equal(sent.length, 2, "re-armed still-running run notifies when it finishes");
+	assert.match(sent[1].message.content, /run_async_running/, "second notice is the formerly-running run");
+	assert.doesNotMatch(sent[1].message.content, /run_async_old/, "long-gone run stays silent");
+	let runningRecordAfter = null;
+	const runningRecordDeadline = Date.now() + 10_000;
+	while (Date.now() < runningRecordDeadline) {
+		runningRecordAfter = JSON.parse(await readFile(join(worktreeCwd, ".pi/agent/runs/run_async_running/run.json"), "utf8"));
+		if (runningRecordAfter.completion?.notified === true) break;
+		await sleep(50);
+	}
+	assert.equal(runningRecordAfter?.completion?.notified, true, "re-armed delivery records the run-record marker");
 
 	assert.equal(messageRenderer?.customType, SUBAGENT_COMPLETION_MESSAGE_TYPE, "completion message renderer registers");
 	const rendered = messageRenderer.renderer(

@@ -3,7 +3,7 @@
 
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { open, readFile, readdir, stat } from "node:fs/promises";
+import { open, readdir, stat } from "node:fs/promises";
 import { join } from "node:path";
 import {
 	truncateToWidth,
@@ -28,6 +28,12 @@ import { clip, stripAnsi } from "./core/text-width.ts";
 import { isEscapeKey, isArrowKey } from "./core/keyboard.ts";
 import { nowMs, fmtAge, fmtDuration } from "./core/formatters.ts";
 import { readJson, resolveSessionRunTarget } from "./session-runs.ts";
+import {
+	normalizeAssistantMessage,
+	normalizeContentBlock,
+	readPiTranscript,
+	type TranscriptItem,
+} from "./watch-transcript.ts";
 
 const WATCH_REFRESH_MS = 1_000;
 const RUNS_DIR = ".pi/agent/runs";
@@ -53,23 +59,6 @@ type Digit = "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9";
 interface WatchTui {
 	requestRender?: (force?: boolean) => void;
 }
-
-/** Minimal view of a run + live progress for the modal. */
-interface TranscriptTool {
-	type: "tool";
-	toolCallId: string;
-	toolName: string;
-	args: unknown;
-	result?: unknown;
-	isError: boolean;
-	isPartial: boolean;
-	updateCount: number;
-	progressChars: number;
-}
-
-type TranscriptItem =
-	| { type: "assistant"; message: AssistantMessage; streaming: boolean }
-	| TranscriptTool;
 
 interface WatchRun extends LiveProgress {
 	dir: string;
@@ -409,107 +398,7 @@ async function loadRunProgress(
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
-	return value !== null && typeof value === "object";
-}
-
-async function readPiTranscript(
-	file: string,
-	liveEvents: Record<string, unknown>[] = [],
-): Promise<TranscriptItem[]> {
-	const persistedText =
-		liveEvents.length === 0 ? await readFile(file, "utf8").catch(() => "") : "";
-	if (liveEvents.length === 0 && persistedText.length === 0) return [];
-	const items: TranscriptItem[] = [];
-	const tools = new Map<string, TranscriptTool>();
-	const events =
-		liveEvents.length > 0
-			? liveEvents
-			: persistedText
-					.split(/\r?\n/)
-					.filter((line) => line.length > 0)
-					.flatMap((line) => {
-						try {
-							return [JSON.parse(line) as Record<string, unknown>];
-						} catch {
-							return [];
-						}
-					});
-	for (const event of events) {
-		if (
-			(event.type === "message_start" || event.type === "message_end") &&
-			isRecord(event.message) &&
-			event.message.role === "assistant"
-		) {
-			const existing = items.findLast(
-				(item) => item.type === "assistant" && item.streaming,
-			);
-			if (event.type === "message_end" && existing?.type === "assistant") {
-				const message = event.message as Record<string, unknown>;
-				if (Array.isArray(message.content) && message.content.length > 0)
-					existing.message = message as unknown as AssistantMessage;
-				existing.streaming = false;
-			} else if (event.type === "message_start") {
-				items.push({
-					type: "assistant",
-					message: event.message as unknown as AssistantMessage,
-					streaming: true,
-				});
-			}
-			continue;
-		}
-		if (event.type === "message_update" && isRecord(event.assistantMessageEvent)) {
-			const update = event.assistantMessageEvent;
-			const current = items.findLast(
-				(item) => item.type === "assistant" && item.streaming,
-			);
-			if (current?.type !== "assistant") continue;
-			const index = typeof update.contentIndex === "number" ? update.contentIndex : 0;
-			const content = current.message.content as unknown as Array<
-				Record<string, unknown>
-			>;
-			if (update.type === "text_delta" && typeof update.delta === "string") {
-				const part = content[index];
-				if (isRecord(part) && part.type === "text") part.text = `${part.text ?? ""}${update.delta}`;
-				else content[index] = { type: "text", text: update.delta };
-			}
-			if (update.type === "thinking_delta" && typeof update.delta === "string") {
-				const part = content[index];
-				if (isRecord(part) && part.type === "thinking") part.thinking = `${part.thinking ?? ""}${update.delta}`;
-				else content[index] = { type: "thinking", thinking: update.delta };
-			}
-			continue;
-		}
-		if (event.type === "tool_execution_start" && typeof event.toolCallId === "string") {
-			const tool: TranscriptTool = {
-				type: "tool",
-				toolCallId: event.toolCallId,
-				toolName: typeof event.toolName === "string" ? event.toolName : "tool",
-				args: event.args ?? {},
-				isError: false,
-				isPartial: true,
-				updateCount: 0,
-				progressChars: 0,
-			};
-			tools.set(tool.toolCallId, tool);
-			items.push(tool);
-			continue;
-		}
-		if (
-			(event.type === "tool_execution_update" || event.type === "tool_execution_end") &&
-			typeof event.toolCallId === "string"
-		) {
-			const tool = tools.get(event.toolCallId);
-			if (tool === undefined) continue;
-			if (event.type === "tool_execution_update") tool.updateCount += 1;
-			if (typeof event.progressChars === "number")
-				tool.progressChars = Math.max(tool.progressChars, event.progressChars);
-			tool.result =
-				event.type === "tool_execution_update" ? event.partialResult : event.result;
-			tool.isPartial = event.type === "tool_execution_update";
-			tool.isError = event.type === "tool_execution_end" && event.isError === true;
-		}
-	}
-	return items.slice(-20);
+	return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
 function readHerdrPaneId(
@@ -666,6 +555,14 @@ export class SubagentWatch implements Component {
 	private scrollOffset = 0;
 	private followTail = true;
 	private viewportHeight = 8;
+	// Host markdown components are expensive to rebuild; the host may render
+	// this overlay many times between polls. Cache rendered lines per
+	// transcript item object (a reload creates fresh items, invalidating
+	// naturally) and width.
+	private readonly transcriptLinesCache = new WeakMap<
+		object,
+		{ width: number; lines: string[] }
+	>();
 
 	constructor(
 		private readonly cwd: string,
@@ -852,40 +749,112 @@ export class SubagentWatch implements Component {
 	private renderTranscript(width: number): string[] {
 		const lines: string[] = [];
 		for (const item of this.run.transcript ?? []) {
-			if (item.type === "assistant") {
-				const component = new AssistantMessageComponent(
-					item.message,
-					false,
-					getMarkdownTheme(),
-					"Thinking...",
-					0,
-				);
-				component.updateContent(item.message, item.streaming);
-				lines.push(...component.render(width));
+			const cached = this.transcriptLinesCache.get(item);
+			if (cached !== undefined && cached.width === width) {
+				lines.push(...cached.lines);
 				continue;
 			}
-			const component = new ToolExecutionComponent(
-				item.toolName,
-				item.toolCallId,
-				item.args,
-				{ showImages: false },
+			const rendered = this.renderTranscriptItem(item, width);
+			this.transcriptLinesCache.set(item, { width, lines: rendered });
+			lines.push(...rendered);
+		}
+		return lines;
+	}
+
+	private renderTranscriptItem(item: TranscriptItem, width: number): string[] {
+		try {
+			return this.renderTranscriptItemUnsafe(item, width);
+		} catch {
+			// A malformed item must degrade to plain text, never throw out of
+			// render(): the host turns a render throw into a process crash.
+			return this.transcriptItemFallbackLines(item, width);
+		}
+	}
+
+	private transcriptItemFallbackLines(
+		item: TranscriptItem,
+		width: number,
+	): string[] {
+		try {
+			if (item.type === "assistant") {
+				const parts: string[] = [];
+				const rawContent = (item.message as { content?: unknown } | undefined)
+					?.content;
+				if (Array.isArray(rawContent)) {
+					for (const block of rawContent) {
+						if (!isRecord(block)) continue;
+						if (block.type === "text" && typeof block.text === "string")
+							parts.push(block.text);
+						else if (
+							block.type === "thinking" &&
+							typeof block.thinking === "string"
+						)
+							parts.push(block.thinking);
+					}
+				}
+				return parts.flatMap((part) => wrapTextWithAnsi(part, width));
+			}
+			let resultText = "";
+			if (typeof item.result === "string") resultText = item.result;
+			else if (item.result !== undefined) {
+				try {
+					resultText = JSON.stringify(item.result) ?? "";
+				} catch {
+					resultText = "";
+				}
+			}
+			const label =
+				resultText.length > 0 ? `${item.toolName}: ${resultText}` : item.toolName;
+			return wrapTextWithAnsi(label, width);
+		} catch {
+			return [item.type === "tool" ? item.toolName : "assistant"];
+		}
+	}
+
+	private renderTranscriptItemUnsafe(
+		item: TranscriptItem,
+		width: number,
+	): string[] {
+		if (item.type === "assistant") {
+			const message = normalizeAssistantMessage(item.message);
+			if (message === undefined) return [];
+			const component = new AssistantMessageComponent(
 				undefined,
-				this.tui,
-				this.run.cwd ?? this.cwd,
+				false,
+				getMarkdownTheme(),
+				"Thinking...",
+				0,
 			);
-			component.markExecutionStarted();
-			if (item.result !== undefined) {
-				const renderedResult =
-					isRecord(item.result) && Array.isArray(item.result.content)
-						? {
-							content: item.result.content as Array<{
-								type: string;
-								text?: string;
-							}>,
-							details: item.result.details,
+			component.updateContent(message, item.streaming);
+			return component.render(width);
+		}
+		const component = new ToolExecutionComponent(
+			item.toolName,
+			item.toolCallId,
+			item.args,
+			{ showImages: false },
+			undefined,
+			this.tui,
+			this.run.cwd ?? this.cwd,
+		);
+		component.markExecutionStarted();
+		if (item.result !== undefined) {
+			const resultRecord = isRecord(item.result) ? item.result : undefined;
+			const rawContent =
+				resultRecord !== undefined && Array.isArray(resultRecord.content)
+					? resultRecord.content
+					: undefined;
+			const renderedResult =
+				rawContent !== undefined && resultRecord !== undefined
+					? {
+							content: rawContent.flatMap((entry) => {
+								const block = normalizeContentBlock(entry);
+								return block === undefined ? [] : [block];
+							}) as Array<{ type: string; text?: string }>,
+							details: resultRecord.details,
 							isError: item.isError,
 						}
-						: {
+					: {
 							content: [
 								{
 									type: "text",
@@ -897,11 +866,9 @@ export class SubagentWatch implements Component {
 							],
 							isError: item.isError,
 						};
-				component.updateResult(renderedResult, item.isPartial);
-			}
-			lines.push(...component.render(width));
+			component.updateResult(renderedResult, item.isPartial);
 		}
-		return lines;
+		return component.render(width);
 	}
 
 }

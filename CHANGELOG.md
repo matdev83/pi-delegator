@@ -9,6 +9,29 @@
 
 ### Fixed
 
+- Stop the `/subagent watch` modal from crashing the TUI. Compact persisted
+  `message_update` deltas carry a provider `contentIndex` but drop the
+  block-start events that create earlier blocks, so reconstruction could
+  produce a sparse content array (or one with malformed entries) that the
+  host's `AssistantMessageComponent` dereferences unguarded
+  (`Cannot read properties of undefined (reading 'type')` in render, which
+  the host turns into an uncaught exception). Transcript reconstruction now
+  lives in `src/watch-transcript.ts`, pads omitted blocks densely, bounds
+  implausible content indices instead of materialising huge sparse arrays,
+  sanitizes messages before handing them to host components, degrades any
+  failing item to plain text instead of throwing out of `render()`, and
+  caches unchanged persisted transcripts and rendered items between polls
+  so idle watches stop re-parsing and re-rendering the whole file each tick.
+- Stop session start from resurrecting long-gone subagent completions.
+  The resume path re-armed monitors for every terminal run in the session
+  that lacked `completion.notified` — which included every async run
+  launched before that field existed or before async-by-default notices —
+  so restarting/resuming Pi (e.g. after updating the extension) replayed
+  `subagent-completed` notices for runs finished long ago. Async launches
+  now record a pending marker (`completion.notified: false`) on the run
+  record at launch, delivery flips it on both records, and resume only
+  re-delivers already-terminal runs carrying that pending marker;
+  still-running runs always re-arm.
 - Accept session numbers as well as run IDs for every subagent target.
   `/subagent kill` previously treated a number such as `1` as a literal run
   ID, and both `kill` and `watch` only looked in the session cwd's runs
